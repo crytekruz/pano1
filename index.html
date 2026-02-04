@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>360 Viewer с зумом</title>
+    <style>
+        body {
+            margin: 0; padding: 0; background-color: #f0f0f0;
+            display: flex; justify-content: center; align-items: center;
+            height: 100vh; font-family: sans-serif;
+            overflow: hidden;
+        }
+        #viewer-container {
+            position: relative; width: 100%; max-width: 1920px;
+            aspect-ratio: 16 / 9; cursor: grab; user-select: none;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.2); background: #ddd;
+            overflow: hidden;
+        }
+        #viewer-container:active { cursor: grabbing; }
+        #image-wrapper {
+            width: 100%; height: 100%; position: relative;
+            transition: transform 0.1s ease-out;
+        }
+        #product-image {
+            width: 100%; height: 100%; object-fit: contain;
+            pointer-events: none;
+        }
+        #loader {
+            position: absolute; top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            padding: 20px; background: rgba(255,255,255,0.9);
+            border-radius: 8px; text-align: center;
+            z-index: 10;
+        }
+        .error-msg { color: red; font-weight: bold; margin-top: 10px; display: block;}
+        
+        /* Контролы зума */
+        .zoom-controls {
+            position: absolute; bottom: 20px; right: 20px;
+            display: flex; flex-direction: column; gap: 10px;
+            z-index: 5;
+        }
+        .zoom-btn {
+            width: 40px; height: 40px; border-radius: 50%;
+            background: rgba(255,255,255,0.9); border: 2px solid #333;
+            font-size: 20px; font-weight: bold; cursor: pointer;
+            display: flex; justify-content: center; align-items: center;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.2);
+            transition: all 0.2s;
+        }
+        .zoom-btn:hover {
+            background: white; transform: scale(1.1);
+        }
+        .zoom-btn:active {
+            transform: scale(0.95);
+        }
+        .zoom-level {
+            position: absolute; top: 20px; right: 20px;
+            background: rgba(0,0,0,0.7); color: white;
+            padding: 8px 15px; border-radius: 20px;
+            font-size: 14px; z-index: 5;
+            display: none;
+        }
+        .zoom-center {
+            position: absolute; top: 20px; left: 50%;
+            transform: translateX(-50%);
+            background: rgba(0,0,0,0.7); color: white;
+            padding: 8px 15px; border-radius: 20px;
+            font-size: 12px; z-index: 5;
+            display: none; white-space: nowrap;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="viewer-container">
+        <div id="loader">Начинаю поиск файлов...</div>
+        <div id="image-wrapper">
+            <img id="product-image" src="" alt="360 view">
+        </div>
+        <div class="zoom-level" id="zoom-level">100%</div>
+        <div class="zoom-center" id="zoom-center">Зажмите Ctrl для зума в точку</div>
+        <div class="zoom-controls">
+            <button class="zoom-btn" id="zoom-in">+</button>
+            <button class="zoom-btn" id="zoom-out">-</button>
+            <button class="zoom-btn" id="zoom-reset">↺</button>
+        </div>
+    </div>
+
+    <script>
+        // ================= НАСТРОЙКИ (МЕНЯТЬ ЗДЕСЬ) =================
+        
+        const folderPath = 'Sequence1_006';   // Папка с картинками
+        const fileExtension = 'jpg';   // jpg или png
+        const totalFrames = 36;        // Сколько всего файлов
+        
+        // Настройка имен файлов: Sequence1_Orbit02_000.jpg
+        const fileNamePrefix = 'Sequence1_006_'; // То, что ДО цифр
+        const digitsCount = 2;         // Сколько цифр в номере (3, если 000, 001...)
+        const startNumber = 0;         // С какой цифры начинается первый файл (обычно 0 или 1)
+        const sensitivity = 15;        // Чувствительность мыши
+        
+        // Настройки зума
+        const zoomStep = 0.25;         // Шаг изменения масштаба
+        const minZoom = 0.5;           // Минимальный масштаб (50%)
+        const maxZoom = 4.0;           // Максимальный масштаб (400%)
+        const defaultZoom = 1.0;       // Масштаб по умолчанию (100%)
+        
+        // ============================================================
+
+        const imgElement = document.getElementById('product-image');
+        const imageWrapper = document.getElementById('image-wrapper');
+        const container = document.getElementById('viewer-container');
+        const loader = document.getElementById('loader');
+        const zoomInBtn = document.getElementById('zoom-in');
+        const zoomOutBtn = document.getElementById('zoom-out');
+        const zoomResetBtn = document.getElementById('zoom-reset');
+        const zoomLevel = document.getElementById('zoom-level');
+        const zoomCenter = document.getElementById('zoom-center');
+
+        let loadedCount = 0;
+        const images = [];
+        let hasError = false;
+        
+        // Переменные для зума и панорамирования
+        let currentScale = defaultZoom;
+        let currentTranslateX = 0;
+        let currentTranslateY = 0;
+        let zoomTimeout = null;
+        let centerTimeout = null;
+        let isCtrlPressed = false;
+
+        function preloadImages() {
+            for (let i = 0; i < totalFrames; i++) {
+                const img = new Image();
+                
+                let currentFileNum = startNumber + i; 
+                let formattedNum = currentFileNum.toString().padStart(digitsCount, '0');
+                const path = `${folderPath}/${fileNamePrefix}${formattedNum}.${fileExtension}`;
+
+                img.src = path;
+                
+                img.onload = () => {
+                    if(hasError) return;
+                    loadedCount++;
+                    loader.innerText = `Загружено: ${Math.round((loadedCount / totalFrames) * 100)}%`;
+                    if (loadedCount === totalFrames) {
+                        loader.style.display = 'none';
+                        initViewer();
+                    }
+                };
+
+                img.onerror = () => {
+                    if (!hasError) {
+                        hasError = true;
+                        loader.innerHTML = `
+                            <span class="error-msg">ОШИБКА!</span>
+                            <br>Не могу найти файл: <br><b>${path}</b>
+                            <br><br>
+                            Проверьте настройки в коде:<br>
+                            1. Префикс: "${fileNamePrefix}"<br>
+                            2. Количество нулей: ${digitsCount}<br>
+                            3. Стартовый номер: ${startNumber}
+                        `;
+                    }
+                };
+
+                images.push(img);
+            }
+        }
+
+        let currentFrameIndex = 0;
+        let startX = 0;
+        let startY = 0;
+        let isDragging = false;
+        let isPanning = false;
+        let startTranslateX = 0;
+        let startTranslateY = 0;
+
+        function updateImage(index) {
+            if (index < 0) index = totalFrames - 1;
+            if (index >= totalFrames) index = 0;
+            
+            currentFrameIndex = index;
+            imgElement.src = images[currentFrameIndex].src;
+        }
+
+        // Функция для обновления трансформации
+        function applyTransform() {
+            imageWrapper.style.transform = `
+                translate(${currentTranslateX}px, ${currentTranslateY}px) 
+                scale(${currentScale})
+            `;
+            zoomLevel.textContent = `${Math.round(currentScale * 100)}%`;
+            
+            // Показываем уровень зума
+            zoomLevel.style.display = 'block';
+            if (zoomTimeout) clearTimeout(zoomTimeout);
+            zoomTimeout = setTimeout(() => {
+                zoomLevel.style.display = 'none';
+            }, 2000);
+        }
+
+        // Функция зума к точке
+        function zoomToPoint(pointX, pointY, delta) {
+            const containerRect = container.getBoundingClientRect();
+            
+            // Координаты точки относительно контейнера
+            const pointContainerX = pointX - containerRect.left;
+            const pointContainerY = pointY - containerRect.top;
+            
+            // Координаты точки относительно центра контейнера
+            const containerCenterX = containerRect.width / 2;
+            const containerCenterY = containerRect.height / 2;
+            
+            // Вычисляем смещение точки от центра
+            const offsetX = pointContainerX - containerCenterX;
+            const offsetY = pointContainerY - containerCenterY;
+            
+            // Вычисляем новый масштаб
+            const newScale = Math.max(minZoom, Math.min(maxZoom, currentScale + delta));
+            const scaleChange = newScale / currentScale;
+            
+            // Обновляем сдвиг для зума к точке
+            currentTranslateX = currentTranslateX * scaleChange + (offsetX * (1 - scaleChange));
+            currentTranslateY = currentTranslateY * scaleChange + (offsetY * (1 - scaleChange));
+            
+            currentScale = newScale;
+            applyTransform();
+        }
+
+        // Функции зума к центру (как раньше)
+        function zoomIn() {
+            const newScale = currentScale + zoomStep;
+            if (newScale <= maxZoom) {
+                currentScale = newScale;
+                applyTransform();
+            }
+        }
+
+        function zoomOut() {
+            const newScale = currentScale - zoomStep;
+            if (newScale >= minZoom) {
+                currentScale = newScale;
+                applyTransform();
+            }
+        }
+
+        function resetZoom() {
+            currentScale = defaultZoom;
+            currentTranslateX = 0;
+            currentTranslateY = 0;
+            applyTransform();
+        }
+
+        // Функция панорамирования
+        function startPan(x, y) {
+            isPanning = true;
+            startX = x;
+            startY = y;
+            startTranslateX = currentTranslateX;
+            startTranslateY = currentTranslateY;
+        }
+
+        function doPan(x, y) {
+            if (!isPanning) return;
+            
+            const dx = x - startX;
+            const dy = y - startY;
+            
+            currentTranslateX = startTranslateX + dx;
+            currentTranslateY = startTranslateY + dy;
+            applyTransform();
+        }
+
+        function endPan() {
+            isPanning = false;
+        }
+
+        // Функция вращения (как раньше)
+        function startRotation(x) {
+            isDragging = true;
+            startX = x;
+        }
+
+        function doRotation(x) {
+            if (!isDragging || currentScale > 1.1) return;
+            
+            const deltaX = x - startX;
+            if (Math.abs(deltaX) > sensitivity) {
+                const direction = deltaX > 0 ? 1 : -1;
+                updateImage(currentFrameIndex - direction);
+                startX = x;
+            }
+        }
+
+        function endRotation() {
+            isDragging = false;
+        }
+
+        function initViewer() {
+            updateImage(0);
+            applyTransform();
+            
+            // Показываем подсказку про Ctrl
+            zoomCenter.style.display = 'block';
+            if (centerTimeout) clearTimeout(centerTimeout);
+            centerTimeout = setTimeout(() => {
+                zoomCenter.style.display = 'none';
+            }, 5000);
+
+            // Обработка зума колесиком мыши
+            container.addEventListener('wheel', (e) => {
+                e.preventDefault();
+                
+                if (isCtrlPressed || e.ctrlKey) {
+                    // Зум к точке курсора
+                    const delta = e.deltaY < 0 ? zoomStep : -zoomStep;
+                    zoomToPoint(e.clientX, e.clientY, delta);
+                } else {
+                    // Панорамирование по вертикали при зуме
+                    if (currentScale > 1.1) {
+                        currentTranslateY -= e.deltaY * 0.5;
+                        applyTransform();
+                    }
+                }
+            });
+
+            // Обработка клавиши Ctrl
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Control') {
+                    isCtrlPressed = true;
+                    container.style.cursor = 'zoom-in';
+                    zoomCenter.style.display = 'block';
+                }
+            });
+
+            document.addEventListener('keyup', (e) => {
+                if (e.key === 'Control') {
+                    isCtrlPressed = false;
+                    container.style.cursor = isDragging ? 'grabbing' : 'grab';
+                    zoomCenter.style.display = 'none';
+                }
+            });
+
+            // Кнопки зума (к центру)
+            zoomInBtn.addEventListener('click', zoomIn);
+            zoomOutBtn.addEventListener('click', zoomOut);
+            zoomResetBtn.addEventListener('click', resetZoom);
+
+            // Обработка жестов на тач-устройствах (pinch zoom)
+            let initialDistance = null;
+            let initialScale = currentScale;
+            let initialTranslateX = currentTranslateX;
+            let initialTranslateY = currentTranslateY;
+            let pinchCenterX = 0;
+            let pinchCenterY = 0;
+
+            container.addEventListener('touchstart', (e) => {
+                if (e.touches.length === 2) {
+                    // Начало жеста pinch zoom
+                    e.preventDefault();
+                    const touch1 = e.touches[0];
+                    const touch2 = e.touches[1];
+                    
+                    initialDistance = Math.hypot(
+                        touch1.clientX - touch2.clientX,
+                        touch1.clientY - touch2.clientY
+                    );
+                    initialScale = currentScale;
+                    initialTranslateX = currentTranslateX;
+                    initialTranslateY = currentTranslateY;
+                    
+                    // Центр между двумя пальцами
+                    pinchCenterX = (touch1.clientX + touch2.clientX) / 2;
+                    pinchCenterY = (touch1.clientY + touch2.clientY) / 2;
+                } else if (e.touches.length === 1) {
+                    // Начало перетаскивания
+                    if (currentScale > 1.1) {
+                        startPan(e.touches[0].clientX, e.touches[0].clientY);
+                    } else {
+                        startRotation(e.touches[0].clientX);
+                    }
+                }
+            });
+
+            container.addEventListener('touchmove', (e) => {
+                if (e.touches.length === 2) {
+                    // Продолжение жеста pinch zoom
+                    e.preventDefault();
+                    const touch1 = e.touches[0];
+                    const touch2 = e.touches[1];
+                    const currentDistance = Math.hypot(
+                        touch1.clientX - touch2.clientX,
+                        touch1.clientY - touch2.clientY
+                    );
+                    
+                    if (initialDistance) {
+                        // Центр между двумя пальцами
+                        const currentCenterX = (touch1.clientX + touch2.clientX) / 2;
+                        const currentCenterY = (touch1.clientY + touch2.clientY) / 2;
+                        
+                        const scaleFactor = currentDistance / initialDistance;
+                        const newScale = Math.max(minZoom, Math.min(maxZoom, initialScale * scaleFactor));
+                        
+                        if (newScale !== currentScale) {
+                            const scaleChange = newScale / initialScale;
+                            const containerRect = container.getBoundingClientRect();
+                            
+                            // Координаты центра жеста относительно контейнера
+                            const centerContainerX = pinchCenterX - containerRect.left;
+                            const centerContainerY = pinchCenterY - containerRect.top;
+                            
+                            const containerCenterX = containerRect.width / 2;
+                            const containerCenterY = containerRect.height / 2;
+                            
+                            const offsetX = centerContainerX - containerCenterX;
+                            const offsetY = centerContainerY - containerCenterY;
+                            
+                            // Обновляем трансформацию
+                            currentTranslateX = initialTranslateX * scaleChange + (offsetX * (1 - scaleChange));
+                            currentTranslateY = initialTranslateY * scaleChange + (offsetY * (1 - scaleChange));
+                            currentScale = newScale;
+                            applyTransform();
+                        }
+                    }
+                } else if (e.touches.length === 1) {
+                    // Продолжение перетаскивания
+                    if (currentScale > 1.1) {
+                        doPan(e.touches[0].clientX, e.touches[0].clientY);
+                    } else {
+                        doRotation(e.touches[0].clientX);
+                    }
+                }
+            });
+
+            container.addEventListener('touchend', (e) => {
+                if (e.touches.length < 2) {
+                    // Завершение жеста pinch zoom
+                    initialDistance = null;
+                }
+                if (isPanning) {
+                    endPan();
+                }
+                if (isDragging) {
+                    endRotation();
+                }
+            });
+
+            // Обработка мыши
+            container.addEventListener('mousedown', (e) => {
+                e.preventDefault();
+                if (currentScale > 1.1) {
+                    startPan(e.clientX, e.clientY);
+                } else {
+                    startRotation(e.clientX);
+                }
+            });
+
+            window.addEventListener('mousemove', (e) => {
+                if (isPanning) {
+                    doPan(e.clientX, e.clientY);
+                }
+                if (isDragging) {
+                    doRotation(e.clientX);
+                }
+            });
+
+            window.addEventListener('mouseup', () => {
+                if (isPanning) endPan();
+                if (isDragging) endRotation();
+            });
+
+            // Горячие клавиши для зума
+            document.addEventListener('keydown', (e) => {
+                if (!e.ctrlKey) {
+                    if (e.key === '+' || e.key === '=') {
+                        e.preventDefault();
+                        zoomIn();
+                    } else if (e.key === '-' || e.key === '_') {
+                        e.preventDefault();
+                        zoomOut();
+                    } else if (e.key === '0') {
+                        e.preventDefault();
+                        resetZoom();
+                    }
+                }
+            });
+
+            // Двойной клик для сброса зума
+            container.addEventListener('dblclick', (e) => {
+                if (currentScale > 1.1) {
+                    resetZoom();
+                } else {
+                    // При двойном клике на изображении - зум к точке
+                    zoomToPoint(e.clientX, e.clientY, zoomStep * 2);
+                }
+            });
+        }
+
+        preloadImages();
+    </script>
+</body>
+</html>
